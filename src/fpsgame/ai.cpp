@@ -396,6 +396,7 @@ namespace ai
     {
         static vector<fpsent *> hastried; hastried.setsize(0);
         vec dp = d->headpos();
+        float mdist = mindist > 0 ? mindist*mindist : 0.f;
         while(true)
         {
             float dist = 1e16f;
@@ -406,7 +407,7 @@ namespace ai
                 if(e == d || hastried.find(e) >= 0 || !targetable(d, e)) continue;
                 vec ep = getaimpos(d, e);
                 float v = ep.squaredist(dp);
-                if((!t || v < dist) && (mindist <= 0 || v <= mindist) && (force || cansee(d, dp, ep)))
+                if((!t || v < dist) && (mdist <= 0 || v <= mdist) && (force || cansee(d, dp, ep)))
                 {
                     t = e;
                     dist = v;
@@ -810,6 +811,7 @@ namespace ai
                     return makeroute(d, b, waypoints[b.target].o) ? 1 : 0;
                 break;
             case AI_T_ENTITY:
+                if(check(d, b)) return 1;
                 if(entities::ents.inrange(b.target))
                 {
                     extentity &e = *(extentity *)entities::ents[b.target];
@@ -848,7 +850,7 @@ namespace ai
 
                 case AI_T_PLAYER:
                 {
-                    //if(check(d, b)) return 1;
+                    if(check(d, b)) return 1;
                     fpsent *e = getclient(b.target);
                     if(e && e->state == CS_ALIVE)
                     {
@@ -1121,21 +1123,53 @@ namespace ai
             d->ai->dontmove = true;
             d->ai->spot = vec(0, 0, 0);
         }
-        else if(hunt(d, b))
-        {
-            getyawpitch(dp, vec(d->ai->spot).add(vec(0, 0, d->eyeheight)), d->ai->targyaw, d->ai->targpitch);
-            d->ai->lasthunt = lastmillis;
-        }
         else
         {
-            idle = d->ai->dontmove = true;
-            d->ai->spot = vec(0, 0, 0);
+            vec directpos;
+            if(cmode && cmode->hasdirecttarget(d, b, directpos))
+            {
+                d->ai->spot = directpos;
+                getyawpitch(dp, vec(d->ai->spot).add(vec(0, 0, d->eyeheight)), d->ai->targyaw, d->ai->targpitch);
+                d->ai->lasthunt = lastmillis;
+            }
+            else if(hunt(d, b))
+            {
+                getyawpitch(dp, vec(d->ai->spot).add(vec(0, 0, d->eyeheight)), d->ai->targyaw, d->ai->targpitch);
+                d->ai->lasthunt = lastmillis;
+            }
+            else
+            {
+                idle = d->ai->dontmove = true;
+                d->ai->spot = vec(0, 0, 0);
+            }
         }
 
 		if(!d->ai->dontmove) jumpto(d, b, d->ai->spot);
 
         fpsent *e = getclient(d->ai->enemy);
         bool enemyok = e && targetable(d, e);
+        float sightrange = max(d->ai->views[2], 512.0f), sightrange2 = sightrange*sightrange;
+        fpsent *nearestlos = NULL, *nearestclose = NULL;
+        float nearestlosdist2 = 1e16f, nearestclosedist2 = 280.0f*280.0f;
+        vec hitpos;
+        loopv(players)
+        {
+            fpsent *t = players[i];
+            if(!targetable(d, t)) continue;
+            vec tp = t->headpos();
+            float dist2 = tp.squaredist(dp);
+            if(dist2 < nearestclosedist2)
+            {
+                nearestclose = t;
+                nearestclosedist2 = dist2;
+            }
+            if(dist2 <= sightrange2 && dist2 < nearestlosdist2 && raycubelos(dp, tp, hitpos))
+            {
+                nearestlos = t;
+                nearestlosdist2 = dist2;
+            }
+        }
+
         if(!enemyok || d->skill >= 50)
         {
             fpsent *f = (fpsent *)intersectclosest(dp, d->ai->target, d);
@@ -1152,6 +1186,23 @@ namespace ai
             else if(!enemyok && target(d, b, d->gunselect == GUN_FIST ? 1 : 0, false, SIGHTMIN))
                 enemyok = (e = getclient(d->ai->enemy)) != NULL;
         }
+        if(nearestlos && b.type != AI_S_WAIT)
+        {
+            bool switchtarget = !enemyok;
+            if(!switchtarget && e != nearestlos)
+            {
+                vec epcur = getaimpos(d, e);
+                float curdist2 = epcur.squaredist(dp);
+                bool curlos = raycubelos(dp, epcur, hitpos);
+                if(!curlos || nearestlosdist2 < curdist2*0.7f || !cansee(d, dp, epcur))
+                    switchtarget = true;
+            }
+            if(switchtarget && violence(d, b, nearestlos, d->gunselect == GUN_FIST ? 1 : 0))
+            {
+                e = nearestlos;
+                enemyok = true;
+            }
+        }
         bool insight = false;
         if(enemyok)
         {
@@ -1160,9 +1211,10 @@ namespace ai
             getyawpitch(dp, ep, yaw, pitch);
             fixrange(yaw, pitch);
             insight = cansee(d, dp, ep);
+            bool los = b.type != AI_S_WAIT && dp.squaredist(ep) <= sightrange2 && raycubelos(dp, ep, hitpos);
+            if(insight || los) d->ai->enemyseen = lastmillis;
             bool hasseen = d->ai->enemyseen && lastmillis-d->ai->enemyseen <= (d->skill*10)+3000,
                 quick = d->ai->enemyseen && lastmillis-d->ai->enemyseen <= (d->gunselect == GUN_CG ? 300 : skmod)+30;
-            if(insight) d->ai->enemyseen = lastmillis;
             if(idle || insight || hasseen || quick)
             {
                 float sskew = insight || d->skill > 100 ? 1.5f : (hasseen ? 1.f : 0.5f);
@@ -1209,7 +1261,17 @@ namespace ai
         }
 
         fixrange(d->ai->targyaw, d->ai->targpitch);
-        if(!result) scaleyawpitch(d->yaw, d->pitch, d->ai->targyaw, d->ai->targpitch, frame*0.25f, 1.f);
+        if(!result)
+        {
+            if(nearestclose && b.type != AI_S_WAIT)
+            {
+                float cyaw, cpitch;
+                getyawpitch(dp, getaimpos(d, nearestclose), cyaw, cpitch);
+                fixrange(cyaw, cpitch);
+                scaleyawpitch(d->yaw, d->pitch, cyaw, cpitch, frame, 1.f);
+            }
+            else scaleyawpitch(d->yaw, d->pitch, d->ai->targyaw, d->ai->targpitch, frame*0.5f, 1.f);
+        }
 
         if(d->ai->becareful && d->physstate == PHYS_FALL)
         {
@@ -1499,6 +1561,11 @@ namespace ai
         // the state stack works like a chain of commands, certain commands simply replace each other
         // others spawn new commands to the stack the ai reads the top command from the stack and executes
         // it or pops the stack and goes back along the history until it finds a suitable command to execute
+        if(d->ai->trywipe)
+        {
+            d->ai->wipe();
+            if(d->state == CS_ALIVE) run = true;
+        }
         bool cleannext = false;
         if(d->ai->state.empty()) d->ai->addstate(AI_S_WAIT);
         loopvrev(d->ai->state)

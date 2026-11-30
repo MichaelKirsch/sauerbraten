@@ -769,6 +769,28 @@ struct ctfclientmode : clientmode
         return false;
     }
 
+    bool hasdirecttarget(fpsent *d, ai::aistate &b, vec &pos)
+    {
+        if(b.type == ai::AI_S_PURSUE && b.targtype == ai::AI_T_AFFINITY && flags.inrange(b.target))
+        {
+            flag &f = flags[b.target];
+            if((m_hold ? f.spawnindex < 0 : !ctfflagteam(f.team)) || f.owner || (f.droptime && f.droploc.x < 0)) return false;
+            if(d->flagpickup & (1<<f.id)) return false;
+            if(m_protect && f.team != ctfteamflag(d->team) && !f.droptime && f.vistime == 0) return false;
+            vec fpos = f.pos(), feet = d->feetpos();
+            if(feet.squaredist(fpos) <= 180.0f*180.0f && fabs(fpos.z - feet.z) <= 48.0f)
+            {
+                vec hitpos, fmid = vec(fpos).add(vec(0, 0, 8.0f)), dmid = vec(feet).add(vec(0, 0, 8.0f));
+                if(raycubelos(d->headpos(), fmid, hitpos) && raycubelos(dmid, fmid, hitpos))
+                {
+                    pos = fpos;
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     void dropflag(fpsent *d, int i, int version, const vec &droploc)
     {
         if(!flags.inrange(i)) return;
@@ -786,7 +808,7 @@ struct ctfclientmode : clientmode
         }
         conoutf(CON_GAMEINFO, "%s dropped %s", teamcolorname(d), teamcolorflag(f));
         playsound(S_FLAGDROP);
-        notifybots();
+        notifybots(m_protect);
     }
 
     void flagexplosion(int i, int team, const vec &loc)
@@ -917,7 +939,7 @@ struct ctfclientmode : clientmode
         else if(!f.vistime)
         {
             f.vistime = lastmillis;
-            notifybots();
+            notifybots(m_protect);
         }
     }
 
@@ -1054,6 +1076,32 @@ struct ctfclientmode : clientmode
 
             if(m_protect)
             {
+                // Even while carrying our own flag in Protect, touching a dropped or visible enemy flag scores immediately!
+                int scoregoal = -1;
+                float bestscore = 1e16f;
+                loopv(flags)
+                {
+                    flag &g = flags[i];
+                    if(g.team != ctfteamflag(d->team) && !g.owner && !(g.droptime && g.droploc.x < 0))
+                    {
+                        float dist = g.pos().squaredist(pos);
+                        bool avail = (g.droptime && dist < 500.0f*500.0f) || (g.vistime != 0 && dist < 350.0f*350.0f);
+                        if(avail && dist < bestscore)
+                        {
+                            scoregoal = i;
+                            bestscore = dist;
+                        }
+                    }
+                }
+                if(flags.inrange(scoregoal))
+                {
+                    flag &sg = flags[scoregoal];
+                    d->ai->switchstate(b, ai::AI_S_PURSUE, ai::AI_T_AFFINITY, scoregoal);
+                    vec directpos;
+                    if(ai::makeroute(d, b, sg.pos()) || hasdirecttarget(d, b, directpos))
+                        return true;
+                }
+
                 // In Protect, avoid dying inside own base (which resets flag without invincibility)
                 // If an enemy is close, kite toward safest teammate or safe patrol ring outside BASERADIUS
                 if(nearestenemy && bestedist < 320.0f*320.0f)
@@ -1150,36 +1198,61 @@ struct ctfclientmode : clientmode
         vec pos = d->feetpos();
         if(m_protect)
         {
-            // Priority 1: Urgent! Pick up our dropped flag before 10s reset (-1 score)
+            // Priority 1: Urgent! Grab dropped flags ASAP (enemy dropped flag = instant score, own dropped flag = save -1 reset)
+            int bestdrop = -1;
+            float bestdropdist = 1e16f;
             loopv(flags)
             {
                 flag &g = flags[i];
-                if(g.team == ctfteamflag(d->team) && !g.owner && g.droptime)
+                if(!g.owner && g.droptime && g.droploc.x >= 0)
                 {
+                    bool own = (g.team == ctfteamflag(d->team));
+                    float dist = pos.squaredist(g.pos());
                     int pursuers = countflaginterest(d, i, ai::AI_S_PURSUE, false);
-                    if(pursuers < 2 || pos.squaredist(g.pos()) < 350.0f*350.0f)
+                    bool close = dist < 480.0f*480.0f;
+                    if((close || pursuers < 3) && (close || own || !ai::badhealth(d)))
                     {
-                        d->ai->switchstate(b, ai::AI_S_PURSUE, ai::AI_T_AFFINITY, i);
-                        return true;
-                    }
-                }
-            }
-            // Priority 2: Scoreable enemy flag (vulnerable right now!)
-            if(!ai::badhealth(d))
-            {
-                loopv(flags)
-                {
-                    flag &g = flags[i];
-                    if(g.team != ctfteamflag(d->team) && !g.owner && !g.droptime && g.vistime != 0)
-                    {
-                        int pursuers = countflaginterest(d, i, ai::AI_S_PURSUE, true);
-                        if(pursuers < 2 && pos.squaredist(g.pos()) < 700.0f*700.0f)
+                        float score = own ? dist : dist * 0.75f;
+                        if(score < bestdropdist)
                         {
-                            d->ai->switchstate(b, ai::AI_S_PURSUE, ai::AI_T_AFFINITY, i);
-                            return true;
+                            bestdrop = i;
+                            bestdropdist = score;
                         }
                     }
                 }
+            }
+            if(flags.inrange(bestdrop))
+            {
+                d->ai->switchstate(b, ai::AI_S_PURSUE, ai::AI_T_AFFINITY, bestdrop);
+                return true;
+            }
+            // Priority 2: Unprotected flags at spawn (both enemy flag = instant score, and own unlocked flag = pick up before enemy scores!)
+            int bestunprot = -1;
+            float bestunprotdist = 1e16f;
+            loopv(flags)
+            {
+                flag &g = flags[i];
+                if(!g.owner && !g.droptime && g.vistime != 0)
+                {
+                    bool own = (g.team == ctfteamflag(d->team));
+                    float dist = pos.squaredist(g.pos());
+                    int pursuers = countflaginterest(d, i, ai::AI_S_PURSUE, true);
+                    bool close = dist < 480.0f*480.0f;
+                    if((close || pursuers < 2) && (close || own || !ai::badhealth(d)))
+                    {
+                        float score = own ? dist : dist * 0.85f;
+                        if(score < bestunprotdist)
+                        {
+                            bestunprot = i;
+                            bestunprotdist = score;
+                        }
+                    }
+                }
+            }
+            if(flags.inrange(bestunprot))
+            {
+                d->ai->switchstate(b, ai::AI_S_PURSUE, ai::AI_T_AFFINITY, bestunprot);
+                return true;
             }
             // Priority 3: Pick up own unclaimed flag at spawn if nobody else is doing it
             loopv(flags)
@@ -1274,6 +1347,7 @@ struct ctfclientmode : clientmode
                 {
                     if(!f.owner)
                     {
+                        if(f.droptime && f.droploc.x < 0) continue;
                         int pursuers = countflaginterest(d, j, ai::AI_S_PURSUE, true);
                         if(f.droptime || pursuers == 0 || (f.vistime != 0 && pursuers < 2))
                         {
@@ -1282,7 +1356,7 @@ struct ctfclientmode : clientmode
                             n.node = ai::closestwaypoint(f.pos(), ai::SIGHTMIN, true);
                             n.target = j;
                             n.targtype = ai::AI_T_AFFINITY;
-                            n.score = pos.squaredist(f.pos()) / (f.droptime ? 1000.f : (f.vistime != 0 ? 200.f : 60.f));
+                            n.score = pos.squaredist(f.pos()) / (f.droptime ? 1000.f : (f.vistime != 0 ? 400.f : 60.f));
                         }
                     }
                     else
@@ -1319,16 +1393,17 @@ struct ctfclientmode : clientmode
                     }
                     else if(f.droptime)
                     {
-                        // Guard enemy dropped flag so they can't pick it up and lose 1pt on reset
-                        int guards = countflaginterest(d, j, ai::AI_S_DEFEND, true);
-                        if(guards < 2)
+                        // Enemy dropped flag: touch it ASAP to score!
+                        if(f.droploc.x < 0) continue;
+                        int pursuers = countflaginterest(d, j, ai::AI_S_PURSUE, true);
+                        if(pursuers < 3)
                         {
                             ai::interest &n = interests.add();
-                            n.state = ai::AI_S_DEFEND;
+                            n.state = ai::AI_S_PURSUE;
                             n.node = ai::closestwaypoint(f.pos(), ai::SIGHTMIN, true);
                             n.target = j;
                             n.targtype = ai::AI_T_AFFINITY;
-                            n.score = pos.squaredist(f.pos()) / 60.f;
+                            n.score = pos.squaredist(f.pos()) / 1200.f;
                         }
                     }
                     else if(f.vistime != 0)
@@ -1342,7 +1417,7 @@ struct ctfclientmode : clientmode
                             n.node = ai::closestwaypoint(f.pos(), ai::SIGHTMIN, true);
                             n.target = j;
                             n.targtype = ai::AI_T_AFFINITY;
-                            n.score = pos.squaredist(f.pos()) / 300.f;
+                            n.score = pos.squaredist(f.pos()) / 500.f;
                         }
                     }
                     // Note: when f.vistime == 0 at enemy spawn, skip walking onto it until it becomes visible
@@ -1459,16 +1534,26 @@ struct ctfclientmode : clientmode
 			flag &f = flags[b.target];
             if(m_protect)
             {
+                vec directpos;
                 if(f.team == ctfteamflag(d->team))
                 {
-                    if(!f.owner) return ai::makeroute(d, b, f.pos());
+                    if(!f.owner)
+                    {
+                        if(f.droptime && f.droploc.x < 0) return false;
+                        return ai::makeroute(d, b, f.pos()) || hasdirecttarget(d, b, directpos);
+                    }
                     return false;
                 }
                 else
                 {
-                    if(f.droptime) return ai::defend(d, b, f.pos(), float(FLAGRADIUS*2), float(FLAGRADIUS*5), 2);
                     if(f.owner) return ai::violence(d, b, f.owner, 4);
-                    return false;
+                    if(f.droptime)
+                    {
+                        if(f.droploc.x < 0) return false;
+                        return ai::makeroute(d, b, f.pos()) || hasdirecttarget(d, b, directpos);
+                    }
+                    if(f.vistime == 0) return false;
+                    return ai::makeroute(d, b, f.pos()) || hasdirecttarget(d, b, directpos);
                 }
             }
 			if(f.droptime) return ai::makeroute(d, b, f.pos());
@@ -1521,17 +1606,26 @@ struct ctfclientmode : clientmode
 			flag &f = flags[b.target];
             if(m_protect)
             {
+                vec directpos;
                 if(f.team == ctfteamflag(d->team))
                 {
-                    if(!f.owner) return ai::makeroute(d, b, f.pos());
+                    if(!f.owner)
+                    {
+                        if(f.droptime && f.droploc.x < 0) return false;
+                        return ai::makeroute(d, b, f.pos()) || hasdirecttarget(d, b, directpos);
+                    }
                     return false;
                 }
                 else
                 {
                     if(f.owner) return ai::violence(d, b, f.owner, 4);
-                    if(f.droptime) return ai::defend(d, b, f.pos(), float(FLAGRADIUS*2), float(FLAGRADIUS*5), 2);
+                    if(f.droptime)
+                    {
+                        if(f.droploc.x < 0) return false;
+                        return ai::makeroute(d, b, f.pos()) || hasdirecttarget(d, b, directpos);
+                    }
                     if(f.vistime == 0) return false;
-                    return ai::makeroute(d, b, f.pos());
+                    return ai::makeroute(d, b, f.pos()) || hasdirecttarget(d, b, directpos);
                 }
             }
 			if(!m_hold && f.team == ctfteamflag(d->team))

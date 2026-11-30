@@ -687,6 +687,7 @@ namespace game
         virtual bool aidefend(fpsent *d, ai::aistate &b) { return false; }
         virtual bool aipursue(fpsent *d, ai::aistate &b) { return false; }
         virtual bool hasobjective(fpsent *d) { return false; }
+        virtual bool hasdirecttarget(fpsent *d, ai::aistate &b, vec &pos) { return false; }
     };
 
     extern clientmode *cmode;

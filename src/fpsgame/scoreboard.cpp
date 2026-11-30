@@ -11,6 +11,8 @@ namespace game
     VARP(showspectators, 0, 1, 1);
     VARP(highlightscore, 0, 1, 1);
     VARP(showconnecting, 0, 0, 1);
+    VARP(showfrags, 0, 1, 1);
+    VARP(showdeaths, 0, 1, 1);
 
     static hashset<teaminfo> teaminfos;
 
@@ -226,12 +228,21 @@ namespace game
                 g.pushlist(); // horizontal
             }
 
-            if(!cmode || !cmode->hidefrags())
+            if(showfrags || !cmode || !cmode->hidefrags())
             { 
                 g.pushlist();
                 g.strut(6);
                 g.text("frags", fgcolor);
                 loopscoregroup(o, g.textf("%d", 0xFFFFDD, NULL, o->frags));
+                g.poplist();
+            }
+
+            if(showdeaths)
+            {
+                g.pushlist();
+                g.strut(7);
+                g.text("deaths", fgcolor);
+                loopscoregroup(o, g.textf("%d", 0xFFFFDD, NULL, o->deaths));
                 g.poplist();
             }
 
